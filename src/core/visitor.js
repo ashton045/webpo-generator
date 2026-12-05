@@ -6,6 +6,7 @@ import {
     WEB_CLIENT_VERSION,
     YT_BASE
 } from '../utils/constants.js';
+import { httpRequest } from '../utils/http.js';
 
 let visitorData;
 let visitorGl = null;
@@ -44,18 +45,18 @@ export function parseSwJsData(data) {
 }
 
 export async function fetchSwJsSession(timeout = 15000) {
-    const res = await fetch(`${YT_BASE}/sw.js_data`, {
+    const res = await httpRequest(`${YT_BASE}/sw.js_data`, {
         headers: {
             accept: '*/*',
             'accept-language': 'en-US,en;q=0.9',
             'user-agent': USER_AGENT
         },
-        signal: AbortSignal.timeout(timeout)
+        timeout
     });
 
     if (!res.ok) throw new Error(`sw.js_data returned ${res.status}`);
 
-    const parsed = parseSwJsData(await res.text());
+    const parsed = parseSwJsData(res.text);
     if (!parsed?.visitorData) {
         throw new Error('visitor data was not found in sw.js_data');
     }
@@ -78,18 +79,18 @@ function extract(value) {
 }
 
 async function fetch_initial_page(timeout) {
-    const res = await fetch(YT_BASE, {
+    const res = await httpRequest(YT_BASE, {
         headers: {
             accept: '*/*',
             'accept-language': 'en-US,en;q=0.9',
             'user-agent': USER_AGENT
         },
-        signal: AbortSignal.timeout(timeout)
+        timeout
     });
 
     if (!res.ok) throw new Error(`something went wrong ${res.status}`);
 
-    const txt = await res.text();
+    const txt = res.text;
     const config = txt.match(/ytcfg\.set\(({.+?})\);/s)?.[1];
     const visitor =
         txt.match(/VISITOR_DATA\s*[:=]\s*["']([^"']+)["']/i)?.[1] ||
