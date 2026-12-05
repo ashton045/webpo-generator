@@ -13,6 +13,7 @@ import {
 } from './src/utils/constants.js';
 import { createColdStartToken, decodeColdStartToken } from './src/utils/coldStart.js';
 import { base64ToUint8, buildURL, parse_json, Uint8ToBase64 } from './src/utils/helpers.js';
+import { httpRequest } from './src/utils/http.js';
 import { resolveTimezoneForCountry } from './src/utils/timezone.js';
 
 export { createColdStartToken, decodeColdStartToken, resolveTimezoneForCountry };
@@ -459,7 +460,7 @@ async function fetchHomepageAttestation(dom) {
             await new Promise((resolve) => setTimeout(resolve, 250));
         }
         try {
-            const res = await fetch(YT_BASE, {
+            const res = await httpRequest(YT_BASE, {
                 headers: {
                     accept: '*/*',
                     'accept-language': 'en-US,en;q=0.7',
@@ -469,7 +470,7 @@ async function fetchHomepageAttestation(dom) {
             });
             if (!res.ok) continue;
 
-            const txt = await res.text();
+            const txt = res.text;
             await applyYtConfigFromHtml(dom, txt);
             const extracted = extractHomepageAttestation(txt);
             if (extracted.challenge?.bgChallenge || extracted.eacrToken) {
