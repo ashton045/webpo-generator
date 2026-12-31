@@ -1,5 +1,8 @@
 export default [
     {
+        ignores: ['public-instance/**', 'node_modules/**']
+    },
+    {
         files: ['**/*.js'],
         languageOptions: {
             ecmaVersion: 'latest',

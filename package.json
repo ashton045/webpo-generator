@@ -7,7 +7,6 @@
     "scripts": {
         "start": "node --env-file-if-exists=.env server.js",
         "test": "node --test test/unit.test.js",
-        "test:syntax": "node --check server.js && node --check botguard.js && node --check src/core/workerPool.js",
         "test:mweb": "node test/mweb.js",
         "test:tv": "node test/tvhtml5_simply.js",
         "test:music": "node test/web_remix.js",
@@ -18,7 +17,7 @@
     },
     "keywords": [],
     "author": "https://github.com/ashton045",
-    "license": "LGPL-3.0-or-later",
+    "license": "GPL-3.0-or-later",
     "dependencies": {
         "canvas": "^3.2.3",
         "countries-and-timezones": "^3.11.0",

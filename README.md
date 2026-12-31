@@ -55,10 +55,19 @@ I cannot give you the guarantee of full uptime but i'll do my best to keep it up
 - **MAX_CACHE_TTL** - max `videoId` token cache ttl in ms, default is `21600000` (`6h`)
 - **LR_TTL** - `livingRoomPoTokenId` cache ttl in ms, default is `3600000` (`1h`)
 - **MAX_MINTER_TTL** - max cached minter lifetime in ms, default is `7200000` (`2h`)
-- **FALLBACK_MINTER_TTL** - max fallback minter lifetime in ms, default is `900000` (`15m`)
-- **ALLOW_UNBOUND_ATT_FALLBACK** - allow unbound `att/get` for `videoId` bindings when `true`, default `false`
-- **ALLOW_WAA_CREATE_FALLBACK** - allow WAA `Create` for `videoId` bindings when `true`, default `false`
-- **ALLOW_TV_CONFIG_FALLBACK** - allow `tv_config` for `videoId` bindings when `true`, default `false`
+- **PREWARM** - pre-warm visitor session, geo timezone, and minter on startup, default is `true` (set `false` to disable)
+- **BOTGUARD_RUNTIME** - BotGuard runtime mode: `jsdom` (default: uses JSDOM with `GenerateIT`, no browser required), `browser` (requires Chrome/Edge with `/youtubei/v1/att/log`), or `auto` (uses Chromium/Edge if installed, else JSDOM)
+- **HTTP_PROTOCOL** - HTTP client protocol for outbound YouTube/WAA requests: `http/1.1` (default) or `http/2`
+- **BROWSER_PATH** - optional path (or executable name on `PATH`) to Chrome, Chromium, or Microsoft Edge on any OS (Windows/macOS/Linux), e.g. in `.env`:
+  ```env
+  # Windows
+  BROWSER_PATH="C:\Program Files\Google\Chrome\Application\chrome.exe"
+  # BROWSER_PATH="C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+  # macOS
+  # BROWSER_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  # Linux
+  # BROWSER_PATH="/usr/bin/google-chrome"
+  ```
 
 ## IPv6/IPv4 bindings
 it's very simple to bind your host to either IPv4/IPv6 interface is by setting `HOST=0.0.0.0` or `HOST=::` in your environment. To access the service locally use `http://localhost:8080` or `http://[::1]:8001` or insert an actual IPv4/IPv6 to get access from another device.
@@ -192,24 +201,18 @@ An attestation is not the final PoT btw cuz it's evidence produced by the botgua
 
 ### How a WebPO token is generated
 
-The service can obtain a botguard challenge through 4 methods, ordered from highest compatibility to lowest:
+The service fetches visitor session metadata (`visitorData` and region `gl`) from `/sw.js_data` on startup (using the configured `HTTP_PROTOCOL`, `http/1.1` by default), pre-syncs the worker timezone when the host runs in `UTC`, and obtains a BotGuard challenge in order:
 
-1. **yt homepage** - The service fetches the home page (with `SOCS=CAI` cookie and a `250ms` retry if needed), extracts `ytcfg.set(...)` and `EVENT_ID` into the virtual page, and reads the challenge and `eacrToken` from `window.ytAtN(...)`, `window.ytAtR`, or `initialAttestationDataJson`. Works for all bindings.
-2. **innertube att** - sends a `POST` request to `/youtubei/v1/att/get?prettyPrint=false` with a `WEB` client ctx (and `eacrToken` when available) to receive the botguard challenge directly. Calling it without `eacrToken` only runs as a fallback for `non videoId` bindings (unless overridden).
-3. **WAA Create RPC** - sends the request key to Google's `WAA Create` endpoint (`$rpc/google.internal.waa.v1.Waa/Create`) as a fallback for `non videoId` bindings (unless overridden). The response can be encoded, so the service decodes it before reading the program, global name, and interpreter info.
-4. **tv config** - fetches `/tv_config` via `node:https` for `non videoId` bindings (unless overridden), which contains challenge data directly and does not depend on homepage event data.
+1. **yt homepage** - Fetches the home page (with the configured `User-Agent` and `SOCS=CAI` cookie), extracts `ytcfg.set(...)` and timezone geo (`GL`), and reads the challenge and `eacrToken` from `window.ytAtN(...)`, `window.ytAtR`, or `initialAttestationDataJson`.
+2. **dynamic att/get** - If the homepage returns an `eacrToken` without an inline `bgChallenge` and includes `ytcfg` client fields, calls `/youtubei/v1/att/get?prettyPrint=false` dynamically using the page config.
+3. **WAA Create RPC** - Falls back to YouTube/Google's JNN/WAA `Create` endpoint (`/api/jnn/v1/Create` or `$rpc/google.internal.waa.v1.Waa/Create`) when needed.
 
-Fallback minters (unbound `att/get`, `WAA Create`, `tv_config`) are never reused for `videoId` requests. If a `videoId` request comes in while a fallback minter is cached, the service resets it and fetches a `videoId` compatible challenge (`yt homepage` or `eacrToken` with `att/get`) instead.
+After the challenge is fetched, the runtime solves it in one of two modes (`BOTGUARD_RUNTIME`):
 
-The hardcoded innertube key is being used in here for certain requests, as that key has been registered for google's private apis.
+- **`jsdom` (default)** - Loads and caches the interpreter script, executes it inside an isolated `JSDOM` environment (with homepage cookies and `/generate_204` beacon forwarding), and sends the BotGuard snapshot telemetry to WAA **`GenerateIT`**.
+- **`browser` (`BOTGUARD_RUNTIME=browser`, or `auto` when Chrome/Edge is detected)** - Runs inside an isolated headless Chromium/Edge session via CDP, fetches the page/challenge (`ytAtN` or `att/get`), executes BotGuard (`ENGAGEMENT_TYPE_INTEGRITY_GENERATION`), and exchanges `webResponse` with **`/youtubei/v1/att/log?prettyPrint=false`** for an integrity token while minting tokens directly inside that browser session.
 
-After the challenge is fetched, it loads the interpreter js using the same user agent.
-
-The interpreter is executed with `new Function()` inside a `JSDOM` based mimicked browser env (with a matching `navigator.userAgent`, or `TV_USER_AGENT` for `tv_config`). The bytecode program is then passed into the vm.
-
-The snapshot collects the runtime signals and produces the botguard response. The service sends that response to the `GenerateIT` endpoint together with the request key. GenerateIT returns an `integrity token`, its estimated lifetime, and a mint refresh threshold.
-
-The integrity token is passed to the `WebPO minter` function returned by botguard, which stays cached up to its TTL. The minter then produces the PoToken:
+Both paths return an `integrity token`, TTL, and mint refresh threshold. The resulting `WebPO minter` stays cached up to its TTL and signs bindings locally:
 
 ```text
 content binding → botguard minter → WebPO bytes → websafe Base64 PoT
