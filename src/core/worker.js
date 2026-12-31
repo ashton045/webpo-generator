@@ -1,30 +1,34 @@
 import { parentPort } from 'node:worker_threads';
+import { webPoClient } from '../../botguard.js';
 import { generate } from './generator.js';
-import { resetMinter } from '../../botguard.js';
-import { resetVisitorData } from './visitor.js';
+import { visitorManager } from './visitor.js';
 
-parentPort.on('message', async (message) => {
-    if (message?.type === 'invalidate') {
-        resetMinter(message.minterSession || null);
-        if (!message.minterSession) {
-            resetVisitorData();
-        }
+parentPort.on('close', () => webPoClient.resetMinter());
+
+parentPort.on('message', async (msg) => {
+    if (msg?.type === 'shutdown') {
+        webPoClient.resetMinter();
+        try {
+            parentPort.postMessage({ type: 'shutdown_ack' });
+        } catch {}
         return;
     }
 
-    const { contentBinding, visitorTtl, requestTimeout, timeout, ttl } = message;
+    if (msg?.type === 'invalidate') {
+        webPoClient.resetMinter(msg.minterSession || null);
+        if (!msg.minterSession) visitorManager.reset();
+        return;
+    }
+
     try {
         parentPort.postMessage({
             type: 'success',
-            data: await generate(contentBinding, ttl || visitorTtl, requestTimeout ?? timeout)
+            data: await generate(msg.contentBinding, msg.ttl, msg.requestTimeout ?? msg.timeout)
         });
-    } catch (error) {
+    } catch (err) {
         parentPort.postMessage({
             type: 'error',
-            error: {
-                message: error.message,
-                stack: error.stack
-            }
+            error: { message: err.message, stack: err.stack }
         });
     }
 });
