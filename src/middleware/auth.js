@@ -1,14 +1,11 @@
 import { timingSafeEqual } from 'node:crypto';
 
-export function isAuthorized(req, token) {
-    if (typeof token !== 'string' || !token?.length) return true;
+export function isAuthorized(req, tok) {
+    if (typeof tok !== 'string' || tok.length === 0) return true;
+    const auth = req?.headers?.authorization;
+    if (typeof auth !== 'string') return false;
 
-    const authorization = req?.headers?.authorization;
-
-    if (typeof authorization !== 'string') return false;
-
-    const expected = Buffer.from(token);
-    const received = Buffer.from(authorization);
-
-    return expected?.length === received?.length && timingSafeEqual(expected, received);
+    const exp = Buffer.from(tok);
+    const got = Buffer.from(auth);
+    return exp.length === got.length && timingSafeEqual(exp, got);
 }
