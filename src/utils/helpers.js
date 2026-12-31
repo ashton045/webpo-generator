@@ -1,73 +1,85 @@
-import { BASE64_MAP, GOOGLE_API_BASE, REG_FOR_BASE64, YT_BASE } from './constants.js';
+import {
+    BASE64_MAP,
+    BindingKind,
+    JNN_API_BASE,
+    LIVING_ROOM_ID_PATTERN,
+    REG_FOR_BASE64,
+    VIDEO_ID_PATTERN,
+    YT_BASE
+} from './constants.js';
 
-export function base64ToUint8(base64) {
-    const base64Mod = base64.replace(REG_FOR_BASE64, (match) => BASE64_MAP[match]);
-    return new Uint8Array([...atob(base64Mod)].map((char) => char.charCodeAt(0)));
+export function base64ToUint8(b64) {
+    return new Uint8Array(
+        [...atob(REG_FOR_BASE64.test(b64) ? b64.replace(REG_FOR_BASE64, (m) => BASE64_MAP[m]) : b64)].map((c) =>
+            c.charCodeAt(0)
+        )
+    );
 }
 
-export function Uint8ToBase64(u8, base64url = false) {
-    const result = btoa(String.fromCharCode(...u8));
-    return base64url ? result.replace(/\+/g, '-').replace(/\//g, '_') : result;
+export function Uint8ToBase64(u8, url_safe = false) {
+    const out = (
+        u8 instanceof Uint8Array ? Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength) : Buffer.from(u8)
+    ).toString('base64');
+    return url_safe ? out.replace(/\+/g, '-').replace(/\//g, '_') : out;
 }
 
-export function buildURL(endpoint, use_api = true) {
-    return `${use_api ? YT_BASE : GOOGLE_API_BASE}/${use_api ? 'api/jnn/v1' : '$rpc/google.internal.waa.v1.Waa'}/${endpoint}`;
+export function buildURL(endpoint, use_yt = true) {
+    return `${use_yt ? YT_BASE : JNN_API_BASE}/${use_yt ? 'api/jnn/v1' : '$rpc/google.internal.waa.v1.Waa'}/${endpoint}`;
 }
 
-export function parse_json(looseJson) {
-    let jsonStr = looseJson
+export function parse_json(raw) {
+    const str = raw
         .replace(/,\s*([\]}])/g, '$1')
         .replace(/\\x([0-9A-Fa-f]{2})/g, '\\u00$1')
-        .replace(/'((?:[^'\\]|\\[\s\S])*)'/g, (_match, innerStr) => {
-            return `"${innerStr.replace(/\\'/g, "'").replace(/"/g, '\\"')}"`;
-        });
+        .replace(/'((?:[^'\\]|\\[\s\S])*)'/g, (_, s) => `"${s.replace(/\\'/g, "'").replace(/"/g, '\\"')}"`);
 
-    let parsedData;
+    let data;
     try {
-        parsedData = JSON.parse(jsonStr);
+        data = JSON.parse(str);
     } catch (err) {
         try {
-            const reg = jsonStr.replace(/([{,]\s*)([a-zA-Z0-9_$]+)\s*:/g, '$1"$2":');
-            parsedData = JSON.parse(reg);
+            data = JSON.parse(str.replace(/([{,]\s*)([a-zA-Z0-9_$]+)\s*:/g, '$1"$2":'));
         } catch {
             throw err;
         }
     }
 
-    const decodeHexEscapes = (value) => {
-        return value.replace(/\\x([0-9A-Fa-f]{2})/g, (_match, hex) => {
-            return String.fromCharCode(parseInt(hex, 16));
-        });
-    };
-
-    const normalizeValue = (value) => {
-        if (typeof value === 'string') {
-            const decodedValue = decodeHexEscapes(value);
-            const trimmed = decodedValue.trim();
-
-            if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const norm = (v) => {
+        if (typeof v === 'string') {
+            const s = v.replace(/\\x([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+            if (s.trim().startsWith('{') || s.trim().startsWith('[')) {
                 try {
-                    return normalizeValue(JSON.parse(decodedValue));
+                    return norm(JSON.parse(s));
                 } catch {
-                    return decodedValue;
+                    return s;
                 }
             }
-
-            return decodedValue;
+            return s;
         }
-
-        if (Array.isArray(value)) {
-            return value.map(normalizeValue);
+        if (Array.isArray(v)) return v.map(norm);
+        if (v && typeof v === 'object') {
+            for (const k in v) v[k] = norm(v[k]);
         }
-
-        if (value && typeof value === 'object') {
-            for (const key in value) {
-                value[key] = normalizeValue(value[key]);
-            }
-        }
-
-        return value;
+        return v;
     };
 
-    return normalizeValue(parsedData);
+    return norm(data);
+}
+
+export function decodeBindingKey(val) {
+    if (typeof val !== 'string') return val;
+    try {
+        return decodeURIComponent(val);
+    } catch {
+        return val;
+    }
+}
+
+export function classifyBinding(binding, explicit = true) {
+    if (typeof binding === 'string') {
+        const key = decodeBindingKey(binding.trim());
+        if (VIDEO_ID_PATTERN.test(key)) return BindingKind.VIDEO;
+        if (LIVING_ROOM_ID_PATTERN.test(key)) return BindingKind.LIVING_ROOM;
+    }
+    return explicit ? BindingKind.CUSTOM : BindingKind.VISITOR;
 }

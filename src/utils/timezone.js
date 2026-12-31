@@ -1,18 +1,35 @@
 import ct from 'countries-and-timezones';
 
+export function getSystemTimezone() {
+    try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+    } catch {
+        return null;
+    }
+}
+
+export function isUtcTimezone(tz = getSystemTimezone()) {
+    return !tz || tz === 'UTC' || tz === 'Etc/UTC';
+}
+
+export function isValidTimezone(tz) {
+    if (typeof tz !== 'string' || !tz || tz === 'UTC' || tz === 'Etc/UTC') return false;
+    try {
+        Intl.DateTimeFormat(undefined, { timeZone: tz });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 export function resolveTimezoneForCountry(gl) {
     if (typeof gl !== 'string' || !gl.trim()) return null;
-    const code = gl.trim().toUpperCase();
-    const country = ct.getCountry?.(code) || ct.default?.getCountry?.(code);
-    if (country?.timezones?.length) {
-        return country.timezones[0];
-    }
+    const cc = gl.trim().toUpperCase();
+    const country = ct.getCountry?.(cc) || ct.default?.getCountry?.(cc);
+    if (country?.timezones?.length) return country.timezones[0];
     try {
-        const locale = new Intl.Locale(`und-${code}`);
-        const zones = locale.getTimeZones?.() || locale.timeZones;
-        if (Array.isArray(zones) && zones.length > 0) {
-            return zones[0];
-        }
-    } catch { }
+        const zones = new Intl.Locale(`und-${cc}`).getTimeZones?.();
+        if (Array.isArray(zones) && zones.length > 0) return zones[0];
+    } catch {}
     return null;
 }

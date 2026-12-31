@@ -1,53 +1,51 @@
 import { COLD_START_MAX_BINDING_BYTES } from './constants.js';
 import { base64ToUint8, Uint8ToBase64 } from './helpers.js';
 
-// its generated per response cuz it contains the current time
-export function createColdStartToken(contentBinding, clientState = 1) {
-    const bytecode = new TextEncoder().encode(contentBinding);
+// Per-response token bound with current unix timestamp
+export function createColdStartToken(binding, client_state = 1) {
+    const raw = new TextEncoder().encode(binding);
+    if (raw.length > COLD_START_MAX_BINDING_BYTES) return;
 
-    if (bytecode.length > COLD_START_MAX_BINDING_BYTES) return;
+    const ts = Math.floor(Date.now() / 1000);
+    const hdr = [
+        Math.floor(Math.random() * 256),
+        Math.floor(Math.random() * 256),
+        0,
+        client_state,
+        (ts >> 24) & 0xff,
+        (ts >> 16) & 0xff,
+        (ts >> 8) & 0xff,
+        ts & 0xff
+    ];
 
-    const timestamp = Math.floor(Date.now() / 1000);
-    const rand_keys = [Math.floor(Math.random() * 256), Math.floor(Math.random() * 256)];
+    const pkt = new Uint8Array(2 + hdr.length + raw.length);
+    pkt[0] = 34;
+    pkt[1] = hdr.length + raw.length;
+    pkt.set(hdr, 2);
+    pkt.set(raw, 2 + hdr.length);
 
-    const header = rand_keys.concat(
-        [0, clientState],
-        [(timestamp >> 24) & 0xff, (timestamp >> 16) & 0xff, (timestamp >> 8) & 0xff, timestamp & 0xff]
-    );
+    const payload = pkt.subarray(2);
+    for (let i = 2; i < payload.length; i++) payload[i] ^= payload[i % 2];
 
-    const packet = new Uint8Array(2 + header.length + bytecode.length);
-
-    packet[0] = 34;
-    packet[1] = header.length + bytecode.length;
-    packet.set(header, 2);
-    packet.set(bytecode, 2 + header.length);
-
-    const payload = packet.subarray(2);
-
-    for (let i = 2; i < payload.length; i++) payload[i] = payload[i] ^ payload[i % 2];
-
-    return Uint8ToBase64(packet, true);
+    return Uint8ToBase64(pkt, true);
 }
 
-export function decodeColdStartToken(token) {
-    const packet = base64ToUint8(token);
+export function decodeColdStartToken(tok) {
+    const pkt = base64ToUint8(tok);
+    if (pkt.length < 10 || pkt[0] !== 34) throw new Error('invalid cold start token');
+    if (pkt.length !== pkt[1] + 2 || pkt[1] < 8) throw new Error('invalid cold start packet length');
 
-    if (packet.length < 10 || packet[0] !== 34) throw new Error('invalid cold start token');
+    const payload = pkt.slice(2);
+    for (let i = 2; i < payload.length; i++) payload[i] ^= payload[i % 2];
 
-    const length = packet[1];
-    if (packet.length !== length + 2 || length < 8) throw new Error('invalid cold start packet length');
-
-    const payload = packet.slice(2);
-    for (let i = 2; i < payload.length; i++) payload[i] = payload[i] ^ payload[i % 2];
-
-    const timestamp = ((payload[4] << 24) | (payload[5] << 16) | (payload[6] << 8) | payload[7]) >>> 0;
+    const ts = ((payload[4] << 24) | (payload[5] << 16) | (payload[6] << 8) | payload[7]) >>> 0;
 
     return {
         contentBinding: new TextDecoder().decode(payload.subarray(8)),
-        timestamp,
+        timestamp: ts,
         unknownVal: payload[2],
         clientState: payload[3],
         keys: [payload[0], payload[1]],
-        date: new Date(timestamp * 1000)
+        date: new Date(ts * 1000)
     };
 }
