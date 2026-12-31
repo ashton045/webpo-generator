@@ -1,207 +1,170 @@
-import https from 'node:https';
 import { parentPort } from 'node:worker_threads';
-import { JSDOM } from 'jsdom';
 import {
-    INNERTUBE_API_KEY,
-    REQUEST_KEY,
-    TV_CONFIG,
-    TV_USER_AGENT,
-    USER_AGENT,
-    YT_BASE,
-    WEB_CLIENT_NAME,
-    WEB_CLIENT_VERSION
-} from './src/utils/constants.js';
-import { createColdStartToken, decodeColdStartToken } from './src/utils/coldStart.js';
-import { base64ToUint8, buildURL, parse_json, Uint8ToBase64 } from './src/utils/helpers.js';
-import { httpRequest } from './src/utils/http.js';
-import { resolveTimezoneForCountry } from './src/utils/timezone.js';
+    BrowserBotguardSession,
+    findBrowserBinary,
+    getBotguardRuntime,
+    postAttLog
+} from './src/core/browserRuntime.js';
+import {
+    buildInnertubeContext,
+    buildInnertubeHeaders,
+    buildPageHeaders,
+    extractPageAttestation,
+    getYtcfgGl,
+    logBotguardInterpreter,
+    parseWaaChallenge,
+    parseYtConfigFromHtml,
+    withSessionCookie
+} from './src/core/innertube.js';
+import { visitorManager } from './src/core/visitor.js';
+import { buildCookieJar, createBotguardDom, storeCookies } from './src/utils/browserEnv.js';
+import { JNN_API_KEY, REQUEST_KEY, USER_AGENT, YT_BASE } from './src/utils/constants.js';
+import { base64ToUint8, buildURL, Uint8ToBase64 } from './src/utils/helpers.js';
+import { httpClient } from './src/utils/http.js';
+import { isUtcTimezone, isValidTimezone, resolveTimezoneForCountry } from './src/utils/timezone.js';
 
-export { createColdStartToken, decodeColdStartToken, resolveTimezoneForCountry };
+const INTERPRETER_CACHE_MAX = 8;
 
-function fetchTextHttps(urlStr, headers = {}, maxHeaderSize = 65536, timeoutMs = 15000) {
-    return new Promise((resolve, reject) => {
-        const req = https.request(urlStr, { method: 'GET', headers, maxHeaderSize, timeout: timeoutMs }, (res) => {
-            const chunks = [];
-            res.on('data', (chunk) => chunks.push(chunk));
-            res.on('end', () => {
-                resolve({
-                    ok: res.statusCode >= 200 && res.statusCode < 300,
-                    status: res.statusCode,
-                    text: Buffer.concat(chunks).toString('utf8')
-                });
-            });
-        });
-        req.on('timeout', () => req.destroy(new Error(`HTTPS request timed out: ${urlStr}`)));
-        req.on('error', reject);
-        req.end();
-    });
-}
+const JNN_HEADERS = {
+    'content-type': 'application/json+protobuf',
+    'x-goog-api-key': JNN_API_KEY,
+    'x-user-agent': 'grpc-web-javascript/0.1',
+    'user-agent': USER_AGENT,
+    origin: YT_BASE,
+    referer: `${YT_BASE}/`
+};
 
-const DEFAULT_NAVIGATOR = globalThis.navigator;
-
-export function release_dom(dom, globalName, vmRef) {
-    if (globalName && (vmRef === undefined || globalThis[globalName] === vmRef)) {
+export function release_dom(dom, global_name, vm_ref) {
+    if (global_name && dom?.window && (vm_ref === undefined || dom.window[global_name] === vm_ref)) {
         try {
-            delete globalThis[globalName];
+            delete dom.window[global_name];
         } catch {
-            globalThis[globalName] = undefined;
+            dom.window[global_name] = undefined;
         }
     }
-
-    if (!dom) return;
-
-    if (globalThis.window === dom.window) {
-        for (const property of ['window', 'document', 'location', 'origin', 'yt']) {
-            try {
-                delete globalThis[property];
-            } catch {
-                globalThis[property] = undefined;
-            }
-        }
-        if (DEFAULT_NAVIGATOR !== undefined) {
-            Object.defineProperty(globalThis, 'navigator', {
-                value: DEFAULT_NAVIGATOR,
-                configurable: true,
-                writable: true
-            });
-        }
-    }
-
     try {
-        dom.window.close();
+        dom?.__bgCleanup?.();
+    } catch {}
+    try {
+        dom?.window?.close();
     } catch {}
 }
 
-function disposeRuntime(dom, client, globalName, vmRef) {
-    if (client?.shutdown) {
-        return Promise.resolve(client.shutdown())
-            .catch(() => {})
-            .finally(() => release_dom(dom, globalName, vmRef));
-    }
-    release_dom(dom, globalName, vmRef);
-    return Promise.resolve();
+async function dispose_runtime(dom, client, global_name, vm_ref) {
+    try {
+        await client?.shutdown?.();
+    } catch {}
+    release_dom(dom, global_name, vm_ref);
 }
 
-function parse_waa_challenge(raw_data) {
-    if (raw_data?.bgChallenge) return raw_data;
-
-    if (raw_data?.[0]?.bgChallenge) return raw_data[0];
-
-    let challenge_data;
-
-    if (raw_data?.length > 1 && typeof raw_data[1] === 'string') {
-        const bytes = base64ToUint8(raw_data[1]);
-        challenge_data = JSON.parse(new TextDecoder().decode(bytes.map((value) => value + 97)));
-    } else if (Array.isArray(raw_data?.[0])) {
-        challenge_data = raw_data[0];
-    } else if (Array.isArray(raw_data)) {
-        challenge_data = raw_data;
+async function sync_tz_geo(gl) {
+    const tz = resolveTimezoneForCountry(gl);
+    if (!isValidTimezone(tz) || !isUtcTimezone()) return;
+    if (parentPort) {
+        parentPort.postMessage({ type: 'sync_tz', tz });
+        await new Promise((r) => setTimeout(r, 100));
+    } else {
+        process.env.TZ = tz;
+        new Date().getTimezoneOffset();
     }
-
-    if (!Array.isArray(challenge_data)) return;
-
-    const [message_id, wrapped_script, wrapped_url, interpreter_hash, program, global_name] = challenge_data;
-    const script = Array.isArray(wrapped_script)
-        ? wrapped_script.find((value) => typeof value === 'string')
-        : undefined;
-    const interpreter_url = Array.isArray(wrapped_url)
-        ? wrapped_url.find((value) => typeof value === 'string')
-        : undefined;
-
-    if (!program || !global_name || (!interpreter_url && !script)) return;
-
-    return {
-        bgChallenge: {
-            messageId: message_id,
-            program,
-            globalName: global_name,
-            interpreterHash: interpreter_hash,
-            interpreterUrl: interpreter_url
-                ? {
-                      privateDoNotAccessOrElseTrustedResourceUrlWrappedValue: interpreter_url
-                  }
-                : undefined,
-            interpreterJavascript: {
-                privateDoNotAccessOrElseSafeScriptWrappedValue: script
-            }
-        }
-    };
 }
 
-export async function create_bg(options) {
-    const vm = options.globalObject[options.globalName];
+export class BotGuardClient {
+    #vm_fns;
+    #sync_snap;
 
-    if (!vm || !vm.a) throw new Error('BotGuard VM unavailable');
+    constructor(vm_fns, sync_snap) {
+        this.#vm_fns = vm_fns;
+        this.#sync_snap = sync_snap;
+    }
 
-    const vm_functions = Promise.withResolvers();
+    static async initialize(opts) {
+        const vm = opts.globalObject[opts.globalName];
+        if (!vm?.a) throw new Error('BotGuard VM unavailable');
 
-    const callback = (async_snapshot, shutdown, pass_event, check_camera) => {
-        vm_functions.resolve({ async_snapshot, shutdown, pass_event, check_camera });
-    };
+        const fns = Promise.withResolvers();
+        return new BotGuardClient(
+            fns.promise,
+            await vm.a(
+                opts.program,
+                (asyncSnapshot, shutdown, passEvent, checkCamera) =>
+                    fns.resolve({ asyncSnapshot, shutdown, passEvent, checkCamera }),
+                true,
+                opts.userInteractionElement,
+                () => {},
+                [[], []],
+                undefined,
+                false,
+                []
+            )?.[0]
+        );
+    }
 
-    const sync_snapshot = await vm.a(
-        options.program,
-        callback,
-        true,
-        options.userInteractionElement,
-        () => {},
-        [[], []],
-        undefined,
-        false,
-        []
-    )?.[0];
+    #wait_fns(timeout) {
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('botguard VM initialization timed out')), timeout);
+            this.#vm_fns.then(
+                (fns) => {
+                    clearTimeout(timer);
+                    resolve(fns);
+                },
+                (err) => {
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            );
+        });
+    }
 
-    return {
-        async snapshot(args, timeout = 3000) {
-            const { async_snapshot } = await vm_functions.promise;
+    async snapshot(args, timeout = 3000) {
+        const { asyncSnapshot } = await this.#wait_fns(timeout);
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('botguard VM operation timed out')), timeout);
+            asyncSnapshot(
+                (res) => {
+                    clearTimeout(timer);
+                    resolve(res);
+                },
+                [args.contentBinding, args.signedTimestamp, args.webPoSignalOutput, args.skipPrivacyBuffer]
+            );
+        });
+    }
 
-            return await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('VM operation timed out')), timeout);
+    async pass_event(args) {
+        return (await this.#vm_fns).passEvent?.(args);
+    }
 
-                async_snapshot(
-                    (res) => {
-                        clearTimeout(timer);
-                        resolve(res);
-                    },
-                    [args.contentBinding, args.signedTimestamp, args.webPoSignalOutput, args.skipPrivacyBuffer]
-                );
-            });
-        },
-        async pass_event(args) {
-            const { pass_event } = await vm_functions.promise;
-            return pass_event?.(args);
-        },
-        async check_camera(args) {
-            const { check_camera } = await vm_functions.promise;
-            return check_camera?.(args);
-        },
-        async shutdown() {
-            const { shutdown } = await vm_functions.promise;
-            return shutdown?.();
-        },
-        async snapshot_synchronous(args) {
-            if (!sync_snapshot) throw new Error('synchronous snapshot function not found');
-            return sync_snapshot([
-                args.contentBinding,
-                args.signedTimestamp,
-                args.webPoSignalOutput,
-                args.skipPrivacyBuffer
-            ]);
-        }
-    };
+    async check_camera(args) {
+        return (await this.#vm_fns).checkCamera?.(args);
+    }
+
+    async shutdown() {
+        return (await this.#vm_fns).shutdown?.();
+    }
+
+    async snapshot_synchronous(args) {
+        if (!this.#sync_snap) throw new Error('synchronous snapshot function not found');
+        return this.#sync_snap([
+            args.contentBinding,
+            args.signedTimestamp,
+            args.webPoSignalOutput,
+            args.skipPrivacyBuffer
+        ]);
+    }
 }
 
 export class Minter {
-    constructor(callback, client, dom, iTdata, globalName, vmRef) {
-        this.callback = callback;
+    constructor(cb, client, dom, it_data, global_name, vm_ref, mode = 'normal') {
+        this.callback = cb;
         this.client = client;
         this.dom = dom;
-        this.integrityTokenData = iTdata;
-        this.globalName = globalName;
-        this.vmRef = vmRef;
-        this.expiresAt = iTdata?.expiresAt || 0;
-        const threshold = Number(iTdata?.mint_refresh_threshold ?? iTdata?.mintRefreshThreshold);
-        this.mintThreshold = Number.isFinite(threshold) && threshold > 0 ? threshold : 100;
+        this.integrityTokenData = it_data;
+        this.globalName = global_name;
+        this.vmRef = vm_ref;
+        this.mode = mode;
+        this.expiresAt = it_data?.expiresAt || 0;
+        const threshold = Number(it_data?.mint_refresh_threshold ?? it_data?.mintRefreshThreshold);
+        this.mintThreshold = mode === 'normal' ? (Number.isFinite(threshold) && threshold > 0 ? threshold : 100) : 0;
         this.mintCount = 0;
         this.active = 0;
         this.retired = false;
@@ -212,16 +175,30 @@ export class Minter {
         return this.mintThreshold > 0 && this.mintCount >= this.mintThreshold;
     }
 
-    static async create(integrityToken, webPoSignalOutput, client, dom, globalName, vmRef) {
-        const getMinter = webPoSignalOutput[0];
+    static async create(it_data, sig_out, client, dom, global_name, vm_ref) {
+        if (typeof it_data?.websafe_fallback_token === 'string' && it_data.websafe_fallback_token) {
+            return new Minter(
+                () => it_data.websafe_fallback_token,
+                client,
+                dom,
+                it_data,
+                global_name,
+                vm_ref,
+                'websafe_fallback'
+            );
+        }
 
-        if (!getMinter || !integrityToken?.integrity_token) throw new Error('Could not create WebPO minter');
+        const thr = it_data?.mint_refresh_threshold ?? it_data?.mintRefreshThreshold;
+        if (thr !== undefined && thr !== null && Number(thr) === 0 && it_data?.integrity_token) {
+            const static_tok = Uint8ToBase64(base64ToUint8(it_data.integrity_token), true);
+            return new Minter(() => static_tok, client, dom, it_data, global_name, vm_ref, 'static_it');
+        }
 
-        const callback = await getMinter(base64ToUint8(integrityToken?.integrity_token));
+        if (!sig_out?.[0] || !it_data?.integrity_token) throw new Error('Could not create WebPO minter');
+        const cb = await sig_out[0](base64ToUint8(it_data.integrity_token));
+        if (typeof cb !== 'function') throw new Error('WebPO minter unavailable');
 
-        if (!(callback instanceof Function)) throw new Error('WebPO minter unavailable');
-
-        return new Minter(callback, client, dom, integrityToken, globalName, vmRef);
+        return new Minter(cb, client, dom, it_data, global_name, vm_ref, 'normal');
     }
 
     retire() {
@@ -229,27 +206,22 @@ export class Minter {
         this.close_idles();
     }
 
-    close_idles() {
+    async close_idles() {
         if (!this.retired || this.active > 0 || this.closed) return;
-
         this.closed = true;
-        disposeRuntime(this.dom, this.client, this.globalName, this.vmRef);
+        await dispose_runtime(this.dom, this.client, this.globalName, this.vmRef);
     }
 
-    async mintAsWebsafeString(contentBinding) {
+    async mintAsWebsafeString(binding) {
         this.active++;
         this.mintCount++;
-
         try {
-            const raw = await this.callback(new TextEncoder().encode(contentBinding));
-            if (!raw || raw.length === 0) {
-                throw new Error('Minter returned empty token bytes');
-            }
-            const poToken = Uint8ToBase64(raw, true);
-            if (!poToken || poToken.length < 20) {
-                throw new Error('Generated poToken is unexpectedly short');
-            }
-            return poToken;
+            if (this.mode !== 'normal') return this.callback();
+            const raw = await this.callback(new TextEncoder().encode(binding));
+            if (!raw?.length) throw new Error('Minter returned empty token bytes');
+            const pot = Uint8ToBase64(raw, true);
+            if (!pot || pot.length < 20) throw new Error('Generated poToken is unexpectedly short');
+            return pot;
         } finally {
             this.active--;
             this.close_idles();
@@ -257,556 +229,313 @@ export class Minter {
     }
 }
 
-let minter_promise;
-let expires = 0;
-let cur;
-let cur_source;
-let promise_allows_fallback = false;
-let minter_generation = 0;
+export class WebPoClient {
+    #interp_cache = new Map();
+    #cur_minter;
+    #minter_promise;
+    #minter_exp = 0;
+    #minter_gen = 0;
 
-export function isVideoIdBinding(binding) {
-    if (typeof binding !== 'string') return false;
-    let key = binding.trim();
-    if (!key) return false;
-    try {
-        key = decodeURIComponent(key);
-    } catch {}
-    return /^[A-Za-z0-9_-]{11}$/.test(key);
-}
-
-export function isLivingRoomIdBinding(binding) {
-    if (typeof binding !== 'string') return false;
-    let key = binding.trim();
-    if (!key) return false;
-    try {
-        key = decodeURIComponent(key);
-    } catch {}
-    return /^[A-Za-z0-9+/_-]{11}=$/.test(key);
-}
-
-function canSourceServeRequest(source, allow_fallback) {
-    if (source === 'homepage' || source === 'att_eacr') return true;
-    if (allow_fallback) return true;
-    if (source === 'att_unbound') return process.env.ALLOW_UNBOUND_ATT_FALLBACK === 'true';
-    if (source === 'waa_create') return process.env.ALLOW_WAA_CREATE_FALLBACK === 'true';
-    if (source === 'tv_config') return process.env.ALLOW_TV_CONFIG_FALLBACK === 'true';
-    return false;
-}
-
-export function resetMinter(sessionToken = null) {
-    if (sessionToken && cur?.integrityTokenData?.integrity_token !== sessionToken) {
-        return false;
-    }
-    minter_generation++;
-    cur?.retire();
-    cur = undefined;
-    cur_source = undefined;
-    minter_promise = undefined;
-    promise_allows_fallback = false;
-    expires = 0;
-    return true;
-}
-
-const INTERPRETER_CACHE_MAX = 8;
-const interpreterCache = new Map();
-
-async function syncTimezoneWithGeo(gl) {
-    const targetTz = resolveTimezoneForCountry(gl);
-    if (!targetTz || targetTz === 'UTC' || targetTz === 'Etc/UTC') return;
-    try {
-        Intl.DateTimeFormat(undefined, { timeZone: targetTz });
-        const currentTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if (!currentTz || currentTz === 'UTC' || currentTz === 'Etc/UTC') {
-            if (parentPort) {
-                parentPort.postMessage({ type: 'sync_tz', tz: targetTz });
-                await new Promise((resolve) => setTimeout(resolve, 100));
-            } else {
-                process.env.TZ = targetTz;
-                new Date().getTimezoneOffset();
-            }
-        }
-    } catch {}
-}
-
-async function applyYtConfigFromHtml(dom, txt) {
-    dom.window.yt = { config_: {} };
-
-    for (const match of txt.matchAll(/ytcfg\.set\(({.+?})\);/gs)) {
-        try {
-            Object.assign(dom.window.yt.config_, JSON.parse(match[1]));
-        } catch {
+    async #post_jnn(endpoint, payload, use_yt, jar) {
+        let last_err = 'unknown';
+        for (const api_flag of [use_yt, !use_yt]) {
             try {
-                Object.assign(dom.window.yt.config_, parse_json(match[1]));
-            } catch {}
-        }
-    }
-
-    const reg_match = txt.matchAll(
-        /ytcfg\.set\(["']([A-Za-z0-9_]+)["']\s*,\s*(["'].*?["']|true|false|\d+|{[^}]+}|\[[^\]]+\])\);/gs
-    );
-
-    for (const match of reg_match) {
-        try {
-            dom.window.yt.config_[match[1]] = JSON.parse(match[2]);
-        } catch {
-            dom.window.yt.config_[match[1]] = match[2].replace(/^["']|["']$/g, '');
-        }
-    }
-
-    if (!dom.window.yt.config_.EVENT_ID) {
-        const event_reg = txt.match(/"EVENT_ID"\s*:\s*"([^"]+)"/);
-        if (event_reg) {
-            dom.window.yt.config_.EVENT_ID = event_reg[1];
-        }
-    }
-
-    const gl =
-        dom.window.yt.config_.INNERTUBE_CONTEXT_GL ||
-        dom.window.yt.config_.GL ||
-        dom.window.yt.config_.INNERTUBE_CONTEXT?.client?.gl;
-    await syncTimezoneWithGeo(gl);
-
-    globalThis.yt = dom.window.yt;
-}
-
-function parseAttestationPayload(raw) {
-    let parsed = raw;
-    if (typeof raw === 'string') {
-        try {
-            parsed = JSON.parse(raw);
-        } catch {
-            parsed = parse_json(raw);
-        }
-    }
-    if (!parsed) return {};
-    return {
-        challenge: parsed.R?.bgChallenge ? parsed.R : parse_waa_challenge(parsed.R),
-        eacrToken: parsed.T
-    };
-}
-
-function extractBalancedObject(txt, start_index) {
-    if (start_index < 0 || txt[start_index] !== '{') return null;
-    let depth = 0;
-    let quote = null;
-    for (let i = start_index; i < txt.length; i++) {
-        const ch = txt[i];
-        if (quote) {
-            if (ch === '\\') {
-                i++;
-            } else if (ch === quote) {
-                quote = null;
-            }
-            continue;
-        }
-        if (ch === '"' || ch === "'") {
-            quote = ch;
-        } else if (ch === '{') {
-            depth++;
-        } else if (ch === '}') {
-            depth--;
-            if (depth === 0) {
-                return txt.slice(start_index, i + 1);
-            }
-        }
-    }
-    return null;
-}
-
-function extractHomepageAttestation(txt) {
-    const yt_AtN_start = txt.match(/window\.ytAtN\(\s*(?=\{)/);
-    if (yt_AtN_start) {
-        const rawObj = extractBalancedObject(txt, yt_AtN_start.index + yt_AtN_start[0].length);
-        if (rawObj) {
-            try {
-                const parsed = parseAttestationPayload(rawObj);
-                if (parsed.challenge?.bgChallenge || parsed.eacrToken) return parsed;
-            } catch {}
-        }
-    }
-
-    const ytAtR = txt.match(/window\.ytAtR\s*=\s*(?:(['"])((?:\\.|(?!\1)[\s\S])*)\1|(?=\{))/);
-    if (ytAtR) {
-        try {
-            const rawObj = ytAtR[2]
-                ? ytAtR[2]
-                      .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-                      .replace(/\\(['"\\])/g, '$1')
-                : extractBalancedObject(txt, ytAtR.index + ytAtR[0].length);
-            if (rawObj) {
-                const parsed = parseAttestationPayload(rawObj);
-                if (parsed.challenge?.bgChallenge || parsed.eacrToken) return parsed;
-            }
-        } catch {}
-    }
-
-    const initial_start = txt.match(/initialAttestationDataJson\s*=\s*(?=\{)/);
-    if (initial_start) {
-        const rawObj = extractBalancedObject(txt, initial_start.index + initial_start[0].length);
-        if (rawObj) {
-            try {
-                const parsed = parseAttestationPayload(rawObj);
-                if (parsed.challenge?.bgChallenge || parsed.eacrToken) return parsed;
-            } catch {}
-        }
-    }
-
-    return {};
-}
-
-async function fetchHomepageAttestation(dom) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) {
-            await new Promise((resolve) => setTimeout(resolve, 250));
-        }
-        try {
-            const res = await httpRequest(YT_BASE, {
-                headers: {
-                    accept: '*/*',
-                    'accept-language': 'en-US,en;q=0.7',
-                    'user-agent': USER_AGENT,
-                    cookie: 'SOCS=CAI'
-                }
-            });
-            if (!res.ok) continue;
-
-            const txt = res.text;
-            await applyYtConfigFromHtml(dom, txt);
-            const extracted = extractHomepageAttestation(txt);
-            if (extracted.challenge?.bgChallenge || extracted.eacrToken) {
-                return extracted;
-            }
-        } catch {}
-    }
-    return {};
-}
-
-export async function getWebPo(useYouTubeAPI = true, options = {}) {
-    const { allow_fallback = false } = options;
-
-    while (minter_promise && (expires === 0 || expires > Date.now() + 15000)) {
-        if (cur && cur.isExhausted()) {
-            resetMinter();
-            break;
-        }
-
-        if (cur && cur_source && !canSourceServeRequest(cur_source, allow_fallback)) {
-            resetMinter();
-            break;
-        }
-
-        const pending = minter_promise;
-        const pending_allows_fallback = promise_allows_fallback;
-        let candidate;
-        try {
-            candidate = await pending;
-        } catch (error) {
-            if (allow_fallback && !pending_allows_fallback) {
-                if (!minter_promise) break;
-                continue;
-            }
-            throw error;
-        }
-
-        if (minter_promise !== pending) {
-            continue;
-        }
-
-        if (candidate?.isExhausted?.() || (cur_source && !canSourceServeRequest(cur_source, allow_fallback))) {
-            resetMinter();
-            break;
-        }
-
-        return candidate;
-    }
-
-    resetMinter();
-    promise_allows_fallback = allow_fallback;
-    const build_gen = minter_generation;
-
-    let runtime_dom;
-    let runtime_client;
-    let runtime_global_name;
-    let runtime_vm_ref;
-
-    minter_promise = (async () => {
-        const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
-            url: YT_BASE,
-            referrer: `${YT_BASE}/`,
-            resources: { userAgent: USER_AGENT }
-        });
-
-        runtime_dom = dom;
-        Object.defineProperty(dom.window.navigator, 'userAgent', {
-            value: USER_AGENT,
-            configurable: true
-        });
-        Object.assign(globalThis, {
-            window: dom.window,
-            document: dom.window.document,
-            location: dom.window.location,
-            origin: dom.window.origin
-        });
-
-        Object.defineProperty(globalThis, 'navigator', {
-            value: dom.window.navigator,
-            configurable: true,
-            writable: true
-        });
-
-        let key = REQUEST_KEY;
-        let req_UA = USER_AGENT;
-        let { challenge, eacrToken } = await fetchHomepageAttestation(dom);
-        let challenge_source = challenge?.bgChallenge ? 'homepage' : undefined;
-
-        if (
-            !challenge?.bgChallenge &&
-            (eacrToken || allow_fallback || process.env.ALLOW_UNBOUND_ATT_FALLBACK === 'true')
-        ) {
-            try {
-                const payload = {
-                    context: {
-                        client: {
-                            clientName: WEB_CLIENT_NAME,
-                            clientVersion: WEB_CLIENT_VERSION
-                        }
-                    },
-                    engagementType: 'ENGAGEMENT_TYPE_UNBOUND'
-                };
-
-                if (eacrToken) payload.eacrToken = eacrToken;
-
-                const att_res = await fetch(`${YT_BASE}/youtubei/v1/att/get?prettyPrint=false`, {
+                const url = buildURL(endpoint, api_flag);
+                const res = await httpClient.request(url, {
                     method: 'POST',
-                    headers: {
-                        accept: '*/*',
-                        'content-type': 'application/json',
-                        'user-agent': USER_AGENT,
-                        'x-goog-api-key': INNERTUBE_API_KEY
-                    },
+                    headers: withSessionCookie(JNN_HEADERS, url, jar),
                     body: JSON.stringify(payload)
                 });
-
-                if (!att_res.ok) throw new Error(`att/get returned ${att_res.status}`);
-
-                const attestation = await att_res.json();
-
-                if (!attestation?.bgChallenge) throw new Error('could not get challenge from att/get');
-
-                challenge = { bgChallenge: attestation.bgChallenge };
-                challenge_source = eacrToken ? 'att_eacr' : 'att_unbound';
-            } catch {
-                challenge = undefined;
-                challenge_source = undefined;
+                if (res.ok) {
+                    storeCookies(jar, res.headers['set-cookie'], url);
+                    return res.json();
+                }
+                last_err = res.status;
+            } catch (err) {
+                last_err = err.message;
             }
         }
+        throw new Error(`${endpoint} returned ${last_err}`);
+    }
 
-        if (!challenge?.bgChallenge && (allow_fallback || process.env.ALLOW_WAA_CREATE_FALLBACK === 'true')) {
+    async #fetch_challenge(use_yt) {
+        let ytcfg = null;
+        const jar = buildCookieJar();
+        let eacr_tok;
+
+        if (parentPort && isUtcTimezone()) {
             try {
-                const waa_res = await fetch(buildURL('Create', false), {
+                const sess = await visitorManager.getSession(undefined, 5000);
+                if (sess?.gl) await sync_tz_geo(sess.gl);
+            } catch {}
+        }
+
+        try {
+            const res = await httpClient.request(YT_BASE, { headers: buildPageHeaders(jar, YT_BASE) });
+            if (res.ok) {
+                storeCookies(jar, res.headers['set-cookie'], YT_BASE);
+                ytcfg = parseYtConfigFromHtml(res.text);
+                await sync_tz_geo(getYtcfgGl(ytcfg));
+                const page = extractPageAttestation(res.text);
+                eacr_tok = page.eacrToken;
+                if (page.challenge?.bgChallenge) return { challenge: page.challenge, ytcfg, jar };
+            }
+        } catch {}
+
+        const ctx = buildInnertubeContext(ytcfg);
+        if (ctx && ytcfg?.INNERTUBE_API_KEY) {
+            try {
+                const att_url = `${YT_BASE}/youtubei/v1/att/get?prettyPrint=false`;
+                const att_res = await httpClient.request(att_url, {
                     method: 'POST',
-                    headers: {
-                        'content-type': 'application/json+protobuf',
-                        'x-goog-api-key': INNERTUBE_API_KEY,
-                        'x-user-agent': 'grpc-web-javascript/0.1',
-                        'user-agent': USER_AGENT
-                    },
-                    body: JSON.stringify([key])
+                    headers: buildInnertubeHeaders(ytcfg, att_url, jar),
+                    body: JSON.stringify({
+                        context: ctx,
+                        engagementType: 'ENGAGEMENT_TYPE_UNBOUND',
+                        ...(eacr_tok ? { eacrToken: eacr_tok } : {})
+                    })
                 });
-
-                if (!waa_res.ok) throw new Error(`WAA Create returned ${waa_res.status}`);
-
-                challenge = parse_waa_challenge(await waa_res.json());
-                if (challenge?.bgChallenge) {
-                    challenge_source = 'waa_create';
-                }
-            } catch {
-                challenge = undefined;
-                challenge_source = undefined;
-            }
-        }
-
-        if (!challenge?.bgChallenge && (allow_fallback || process.env.ALLOW_TV_CONFIG_FALLBACK === 'true')) {
-            try {
-                const res = await fetchTextHttps(TV_CONFIG, {
-                    accept: '*/*',
-                    'user-agent': TV_USER_AGENT
-                });
-                if (!res.ok) throw new Error(`tv_config returned ${res.status}`);
-                if (!res.text.startsWith(')]}')) throw new Error('invalid yt tv config response');
-
-                const json = JSON.parse(res.text.slice(4));
-
-                challenge = json.challengeParams?.R ? JSON.parse(json.challengeParams.R) : undefined;
-                key = json.challengeRequestKey || key;
-                if (challenge?.bgChallenge) {
-                    challenge_source = 'tv_config';
-                    req_UA = TV_USER_AGENT;
-                    Object.defineProperty(dom.window.navigator, 'userAgent', {
-                        value: TV_USER_AGENT,
-                        configurable: true
-                    });
-                }
-            } catch {
-                challenge = undefined;
-                challenge_source = undefined;
-            }
-        }
-
-        if (!challenge?.bgChallenge) throw new Error('Could not get botguard challenge');
-
-        const interpreterUrl =
-            challenge.bgChallenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-        const inlineInterpreter =
-            challenge.bgChallenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
-        let interpreter = inlineInterpreter || '';
-        if (!interpreter && interpreterUrl) {
-            if (interpreterCache.has(interpreterUrl)) {
-                interpreter = interpreterCache.get(interpreterUrl);
-            } else {
-                const interp_res = await fetch(`https:${interpreterUrl}`, {
-                    headers: { 'user-agent': req_UA }
-                });
-                if (!interp_res.ok) throw new Error(`BotGuard interpreter returned ${interp_res.status}`);
-                interpreter = await interp_res.text();
-                if (interpreter) {
-                    if (interpreterCache.size >= INTERPRETER_CACHE_MAX) {
-                        interpreterCache.delete(interpreterCache.keys().next().value);
+                if (att_res.ok) {
+                    storeCookies(jar, att_res.headers['set-cookie'], att_url);
+                    const att = att_res.json();
+                    if (att?.bgChallenge) {
+                        return { challenge: { challenge: att.challenge, bgChallenge: att.bgChallenge }, ytcfg, jar };
                     }
-                    interpreterCache.set(interpreterUrl, interpreter);
                 }
-            }
+            } catch {}
         }
 
-        if (!interpreter) throw new Error("couldn't load botguard interpreter");
+        const exp_key = ytcfg?.EXPERIMENT_FLAGS?.html5_web_po_request_key;
+        const req_key = typeof exp_key === 'string' && exp_key.trim().length >= 16 ? exp_key.trim() : REQUEST_KEY;
 
-        new Function(interpreter)();
+        try {
+            const challenge = parseWaaChallenge(await this.#post_jnn('Create', [req_key], use_yt, jar));
+            if (challenge?.bgChallenge) return { challenge, ytcfg, jar };
+        } catch {}
 
-        runtime_global_name = challenge.bgChallenge.globalName;
-        runtime_vm_ref = globalThis[runtime_global_name];
+        throw new Error('Could not get botguard challenge');
+    }
 
-        const client = await create_bg({
-            program: challenge.bgChallenge.program,
-            globalName: runtime_global_name,
-            globalObject: globalThis
-        });
-        runtime_client = client;
+    async #load_interp(bg_challenge) {
+        const raw_url = bg_challenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+        const inline = bg_challenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
+        const cache_key = bg_challenge.interpreterHash || raw_url;
 
-        const endpoint = buildURL('GenerateIT', useYouTubeAPI);
-        const isWebAttested = challenge_source === 'homepage' || challenge_source === 'att_eacr';
-        const maxItAttempts = isWebAttested ? 4 : 1;
+        if (inline) {
+            if (cache_key) this.#cache_interp(cache_key, inline);
+            return inline;
+        }
+        if (cache_key && this.#interp_cache.has(cache_key)) return this.#interp_cache.get(cache_key);
+        if (!raw_url) throw new Error("couldn't load botguard interpreter");
 
-        let signals = [];
-        let integrity_token;
-        let estimated_ttl_secs;
-        let mint_refresh_threshold;
-        let websafe_fallback_token;
+        const url = raw_url.startsWith('http')
+            ? raw_url
+            : raw_url.startsWith('//')
+              ? `https:${raw_url}`
+              : `${YT_BASE}${raw_url}`;
+        const res = await httpClient.request(url, { headers: { 'user-agent': USER_AGENT } });
+        if (!res.ok || !res.text) throw new Error(`BotGuard interpreter returned ${res.status}`);
 
-        for (let itAttempt = 0; itAttempt < maxItAttempts; itAttempt++) {
-            if (itAttempt > 0) {
-                await new Promise((resolve) => setTimeout(resolve, 100 * itAttempt));
+        if (cache_key) this.#cache_interp(cache_key, res.text);
+        return res.text;
+    }
+
+    #cache_interp(k, code) {
+        this.#interp_cache.delete(k);
+        this.#interp_cache.set(k, code);
+        while (this.#interp_cache.size > INTERPRETER_CACHE_MAX) {
+            this.#interp_cache.delete(this.#interp_cache.keys().next().value);
+        }
+    }
+
+    resetMinter(sess_tok = null) {
+        if (sess_tok && this.#cur_minter?.integrityTokenData?.integrity_token !== sess_tok) return false;
+        this.#minter_gen++;
+        this.#cur_minter?.retire();
+        this.#cur_minter = undefined;
+        this.#minter_promise = undefined;
+        this.#minter_exp = 0;
+        return true;
+    }
+
+    #calc_exp(ttl_secs) {
+        const ttl = Number(ttl_secs);
+        if (!Number.isFinite(ttl) || ttl <= 0) throw new Error('Integrity token response returned invalid TTL');
+        return (
+            Date.now() +
+            Math.min(Math.max(1, ttl - 30) * 1000, Number(process.env.MAX_MINTER_TTL) || 2 * 60 * 60 * 1000)
+        );
+    }
+
+    async #create_browser_minter(use_yt, gen) {
+        if (!use_yt || getBotguardRuntime() === 'jsdom') return null;
+        const bin = findBrowserBinary();
+        if (!bin) {
+            if (getBotguardRuntime() === 'browser') {
+                throw new Error('BOTGUARD_RUNTIME=browser requested but no Chromium/Edge binary was found');
             }
-            signals = [];
-            const res = await client.snapshot({ webPoSignalOutput: signals });
+            return null;
+        }
 
-            const generate_options = (request_key) => ({
-                method: 'POST',
-                headers: {
-                    'content-type': 'application/json+protobuf',
-                    'x-goog-api-key': request_key,
-                    'x-user-agent': 'grpc-web-javascript/0.1',
-                    'user-agent': req_UA,
-                    origin: YT_BASE,
-                    referer: `${YT_BASE}/`
-                },
-                body: JSON.stringify([key, res])
-            });
+        let sess;
+        try {
+            sess = await BrowserBotguardSession.launch(bin);
+            const { challengeStr, webResponse, ytcfg, cookieJar, userAgent, globalName } =
+                await sess.bootstrapAttestation({ loadInterpreter: (bg) => this.#load_interp(bg) });
 
-            const t_txt = await fetch(endpoint, generate_options(INNERTUBE_API_KEY));
+            await sync_tz_geo(getYtcfgGl(ytcfg));
+            const it = await postAttLog(challengeStr, webResponse, ytcfg, cookieJar, undefined, userAgent);
+            const minter = await Minter.create(
+                { ...it, expiresAt: this.#calc_exp(it.estimated_ttl_secs) },
+                sess.createWebPoSignalOutput(),
+                { shutdown: () => sess.dispose() },
+                { __bgCleanup: () => sess.disposeSync(), window: { close: () => sess.dispose() } },
+                globalName,
+                undefined
+            );
 
-            if (!t_txt.ok) throw new Error(`GenerateIT returned ${t_txt.status}`);
+            if (gen !== this.#minter_gen) {
+                minter.retire();
+                throw new Error('Minter session invalidated');
+            }
+            return minter;
+        } catch (err) {
+            await sess?.dispose?.();
+            if (getBotguardRuntime() === 'browser') throw err;
+            console.warn(`Browser BotGuard unavailable, falling back to JSDOM: ${err.message}`);
+            return null;
+        }
+    }
 
-            [integrity_token, estimated_ttl_secs, mint_refresh_threshold, websafe_fallback_token] = await t_txt.json();
-
-            if (!integrity_token || base64ToUint8(integrity_token).length <= 66) {
+    async getMinter(use_yt = true) {
+        while (this.#minter_promise && (this.#minter_exp === 0 || this.#minter_exp > Date.now() + 15000)) {
+            if (this.#cur_minter?.isExhausted()) {
+                this.resetMinter();
                 break;
             }
+            const cand = await this.#minter_promise;
+            if (cand && !cand.retired && !cand.isExhausted()) return cand;
+            this.resetMinter();
+            break;
         }
 
-        const ttl = Number(estimated_ttl_secs);
-        const maxMinterLifetimeMs = process.env.MAX_MINTER_TTL
-            ? Number(process.env.MAX_MINTER_TTL)
-            : 2 * 60 * 60 * 1000; // 2 hours max lifetime
-        const fallbackLifetimeMs = process.env.FALLBACK_MINTER_TTL
-            ? Number(process.env.FALLBACK_MINTER_TTL)
-            : 15 * 60 * 1000; // 15 mins max lifetime for fallback extractors so homepage retries regularly
-        const lifetimeCapMs = isWebAttested ? maxMinterLifetimeMs : Math.min(maxMinterLifetimeMs, fallbackLifetimeMs);
-        const ttlMs = Math.max(1, (Number.isFinite(ttl) && ttl > 0 ? ttl : 300) - 30) * 1000;
-        expires = Date.now() + Math.min(ttlMs, lifetimeCapMs);
+        this.resetMinter();
+        const gen = this.#minter_gen;
 
-        const minter = await Minter.create(
-            {
-                integrity_token,
-                mint_refresh_threshold,
-                websafe_fallback_token,
-                expiresAt: expires
-            },
-            signals,
-            client,
-            dom,
-            runtime_global_name,
-            runtime_vm_ref
-        );
-        minter.expiresAt = expires;
+        this.#minter_promise = (async () => {
+            const browser_minter = await this.#create_browser_minter(use_yt, gen);
+            if (browser_minter) {
+                this.#cur_minter = browser_minter;
+                this.#minter_exp = browser_minter.expiresAt;
+                return browser_minter;
+            }
 
-        if (build_gen !== minter_generation) {
-            throw new Error('Minter session invalidated');
+            const { challenge, ytcfg, jar } = await this.#fetch_challenge(use_yt);
+            const exp_key = ytcfg?.EXPERIMENT_FLAGS?.html5_web_po_request_key;
+            const req_key = typeof exp_key === 'string' && exp_key.trim().length >= 16 ? exp_key.trim() : REQUEST_KEY;
+            const dom = await createBotguardDom({ ytcfg, cookieJar: jar });
+
+            let client;
+            let global_name;
+            let vm_ref;
+
+            try {
+                const bg = challenge.bgChallenge;
+                const interp = await this.#load_interp(bg);
+                dom.window.eval(interp);
+
+                global_name = bg.globalName;
+                vm_ref = dom.window[global_name];
+                logBotguardInterpreter(bg, interp, vm_ref?.m, 'jsdom');
+
+                client = await BotGuardClient.initialize({
+                    program: bg.program,
+                    globalName: global_name,
+                    globalObject: dom.window
+                });
+
+                let signals = [];
+                let it_data = null;
+
+                // JSDOM uses WAA GenerateIT with bounded retries until a compact (<= 66 byte) integrity token is returned.
+                for (let attempt = 0; attempt < 4; attempt++) {
+                    if (attempt > 0) await new Promise((r) => setTimeout(r, 100 * attempt));
+                    signals = [];
+                    const [integrity_token, estimated_ttl_secs, mint_refresh_threshold, websafe_fallback_token] =
+                        await this.#post_jnn(
+                            'GenerateIT',
+                            [req_key, await client.snapshot({ contentBinding: {}, webPoSignalOutput: signals })],
+                            use_yt,
+                            jar
+                        );
+                    it_data = {
+                        integrity_token,
+                        estimated_ttl_secs,
+                        mint_refresh_threshold,
+                        websafe_fallback_token
+                    };
+                    if (!integrity_token || base64ToUint8(integrity_token).length <= 66) break;
+                }
+
+                const exp = this.#calc_exp(it_data.estimated_ttl_secs);
+                const minter = await Minter.create(
+                    { ...it_data, expiresAt: exp },
+                    signals,
+                    client,
+                    dom,
+                    global_name,
+                    vm_ref
+                );
+
+                if (gen !== this.#minter_gen) {
+                    minter.retire();
+                    throw new Error('Minter session invalidated');
+                }
+
+                this.#cur_minter = minter;
+                this.#minter_exp = exp;
+                return minter;
+            } catch (err) {
+                await dispose_runtime(dom, client, global_name, vm_ref);
+                throw err;
+            }
+        })();
+
+        try {
+            return await this.#minter_promise;
+        } catch (err) {
+            if (gen === this.#minter_gen) {
+                this.#cur_minter = undefined;
+                this.#minter_promise = undefined;
+                this.#minter_exp = 0;
+            }
+            throw err;
         }
+    }
 
-        cur = minter;
-        cur_source = challenge_source;
+    async fetchPot(binding, use_yt = true, ttl = null) {
+        try {
+            const minter = await this.getMinter(use_yt);
+            const exp_at =
+                Number.isFinite(ttl) && ttl > 0
+                    ? Math.min(minter.expiresAt || this.#minter_exp, Date.now() + ttl)
+                    : minter.expiresAt || this.#minter_exp;
 
-        return minter;
-    })();
-    try {
-        return await minter_promise;
-    } catch (error) {
-        await disposeRuntime(runtime_dom, runtime_client, runtime_global_name, runtime_vm_ref);
-        if (build_gen === minter_generation) {
-            cur = undefined;
-            cur_source = undefined;
-            minter_promise = undefined;
-            promise_allows_fallback = false;
-            expires = 0;
+            return {
+                poToken: await minter.mintAsWebsafeString(binding),
+                contentBinding: binding,
+                ttl: Math.max(0, Math.floor((exp_at - Date.now()) / 1000)),
+                minterSession: minter.integrityTokenData?.integrity_token || null
+            };
+        } catch (err) {
+            this.resetMinter();
+            throw err;
         }
-        throw error;
     }
 }
 
-export async function fetch_pot(contentBinding, useYouTubeAPI = true, ttl = null, options = {}) {
-    let minter;
-    try {
-        const allow_fallback =
-            typeof options?.allow_fallback === 'boolean'
-                ? options.allow_fallback
-                : !isVideoIdBinding(contentBinding) && !isLivingRoomIdBinding(contentBinding);
-        minter = await getWebPo(useYouTubeAPI, { allow_fallback });
-        const minter_expires = minter.expiresAt || expires;
-        const token_expires =
-            Number.isFinite(ttl) && ttl > 0 ? Math.min(minter_expires, Date.now() + ttl) : minter_expires;
+export const webPoClient = new WebPoClient();
 
-        return {
-            poToken: await minter.mintAsWebsafeString(contentBinding),
-            contentBinding,
-            ttl: Math.max(0, Math.floor((token_expires - Date.now()) / 1000)),
-            minterSession: minter.integrityTokenData?.integrity_token || null
-        };
-    } catch (error) {
-        if (!minter || cur === minter) {
-            resetMinter();
-        } else {
-            minter.retire();
-        }
-        throw error;
-    }
+export function fetch_pot(binding, use_yt = true, ttl = null) {
+    return webPoClient.fetchPot(binding, use_yt, ttl);
 }
